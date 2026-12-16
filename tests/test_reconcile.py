@@ -830,3 +830,81 @@ def test_firewall_rules_cover_what_their_list_covers():
     assert (kid['interface'], kid['direction'], kid['source_net'], kid['destination_not']) == (
         'lan,opt1', 'in', '10.0.0.60', '1')
     assert aliases[kid['destination_net']]['content'] == '__lan_network\n__opt1_network'
+
+
+# A site on zone-based policies, as a Network 10.x controller sends it to a
+# gateway that reports firewall/filter v4 and firewall/mangle v6: a policy
+# from Internal to Internal, External and VPN comes once per zone pair
+def policy(chain_number, id, **fields):
+    return dict({'id': id, 'ipVersion': 'v4only', 'target': 'ACCEPT', 'connectionState': [],
+                 'protocol': 'tcp', 'source': {'sets': ['policy_src_ip_%d' % chain_number]},
+                 'destination': {'sets': ['policy_dst_ip_%d' % chain_number, 'policy_dst_port_%d' % chain_number]},
+                 'triggerTag': {'id': 'p%d' % chain_number, 'type': 'FIREWALL_POLICY'}}, **fields)
+
+
+def policy_sets(number, destination):
+    return [{'entries': ['10.0.50.101'], 'identification': {'name': 'policy_src_ip_%d' % number, 'type': 'address'}},
+            {'entries': [destination], 'identification': {'name': 'policy_dst_ip_%d' % number, 'type': 'address'}},
+            {'entries': ['80'], 'identification': {'name': 'policy_dst_port_%d' % number, 'type': 'port'}}]
+
+
+ZONE_CFG = {'udapi': {
+    'firewall/sets': [
+        {'entries': ['10.0.0.0/24', '10.0.50.0/24'], 'identification': {'name': 'local_zoned_subnets', 'type': 'address'}},
+        {'entries': ['10.0.0.0/24', '10.0.50.0/24'], 'identification': {'name': 'local_network', 'type': 'address'}},
+        {'entries': ['10.0.50.0/24'], 'identification': {'name': 'LAN_isolated_subnets', 'type': 'address'}},
+        {'identification': {'name': 'VPN_subnets', 'type': 'address'}},
+    ] + policy_sets(1, '10.0.0.124') + policy_sets(2, '10.0.0.124') + policy_sets(3, '10.0.0.124')
+      + policy_sets(4, '198.51.100.7'),
+    'firewall/filter': [
+        {'config': {'name': 'LAN_IN'}, 'rules': [
+            {'description': 'LAN_LAN jump ', 'destination': {'sets': ['LAN_subnets']}, 'id': 30003,
+             'ipVersion': 'both', 'target': 'LAN_LAN'}]},
+        {'config': {'name': 'LAN_LAN'}, 'rules': [
+            policy(1, 10000, description='NVR to Home Assistant'),
+            {'description': '[LAN_LAN]Isolated Networks', 'id': 30000, 'ipVersion': 'both',
+             'source': {'sets': ['LAN_isolated_subnets']}, 'target': 'DROP',
+             'triggerTag': {'id': 'i1', 'type': 'PREDEF_FW_RULE'}},
+            {'description': '[LAN_LAN]Allow All Traffic', 'id': 2147483647, 'ipVersion': 'both',
+             'target': 'ACCEPT', 'triggerTag': {'id': 'a1', 'type': 'PREDEF_FW_RULE'}}]},
+        {'config': {'name': 'LAN_WAN'}, 'rules': [
+            # the same policy's External copy, to a local address: never matches
+            policy(2, 10000, description='NVR to Home Assistant'),
+            policy(4, 10001, description='NVR to the cloud', target='DROP')]},
+        {'config': {'name': 'LAN_VPN'}, 'rules': [policy(3, 10000, description='NVR to Home Assistant')]},
+    ],
+}}
+
+
+def test_zone_based_policies_are_applied_once_where_they_can_match():
+    assert intent_from_system_cfg(ZONE_CFG).firewall_rules == [
+        FirewallRule('LAN_LAN', 10000, 'NVR to Home Assistant', 'pass', 'inet', 'TCP', source=['10.0.50.101'],
+                     destination=['10.0.0.124'], destination_ports=['80']),
+        FirewallRule('LAN_WAN', 10001, 'NVR to the cloud', 'block', 'inet', 'TCP', source=['10.0.50.101'],
+                     destination=['198.51.100.7'], destination_ports=['80']),
+    ]
+
+
+def test_zone_based_policies_go_ahead_of_isolation():
+    intent = intent_from_system_cfg(ZONE_CFG)
+    wanted, _ = Reconciler._firewall_plan(intent.firewall_rules, {50: 'opt2'})
+    ha = wanted[OWNER_TAG + ' Firewall LAN_LAN 10000: NVR to Home Assistant']
+    assert (ha['interface'], ha['direction'], ha['action']) == ('lan,opt2', 'in', 'pass')
+    assert int(ha['sequence']) < 20000
+
+
+def test_zone_based_isolation_is_read_from_the_zone_set():
+    cfg = copy.deepcopy(VLAN_CFG)
+    for entry in cfg['udapi']['firewall/sets']:
+        if entry['identification']['name'] == 'isolated_subnets':
+            entry['identification']['name'] = 'LAN_isolated_subnets'
+    assert [n.isolated for n in intent_from_system_cfg(cfg).networks] == [
+        n.isolated for n in intent_from_system_cfg(VLAN_CFG).networks] == [True]
+
+
+def test_a_zone_policy_to_any_internal_address_covers_the_local_networks():
+    rule = FirewallRule('LAN_LAN', 10000, 'IoT to LAN', 'block', 'inet', 'any', source=['10.0.40.0/24'])
+    wanted, aliases = Reconciler._firewall_plan([rule], {40: 'opt1'})
+    block = wanted[OWNER_TAG + ' Firewall LAN_LAN 10000: IoT to LAN']
+    assert block['destination_not'] == '0'
+    assert aliases[block['destination_net']]['content'] == '__lan_network\n__opt1_network'

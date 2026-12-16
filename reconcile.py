@@ -20,8 +20,10 @@ until it matches:
   an Unbound blocklist of the apps' domains for the rule's source networks.
   OPNsense can't match traffic by app, so this blocks the DNS lookups.
   app_domains.json lists the domains (see dev/make_app_domains.py).
-- Firewall rules from the UI's LAN and Internet lists, as OPNsense rules
-  ahead of the network rules, on every LAN interface or on the WAN.
+- Firewall rules from the UI's LAN and Internet lists, or its zone-based
+  policies between the Internal and External zones and the gateway, as
+  OPNsense rules ahead of the network rules, on every LAN interface or on
+  the WAN.
   Addresses and ports that don't fit in one rule field become aliases.
 - Static routes, through an existing gateway with the next hop's address or
   one the reconciler adds.
@@ -76,9 +78,12 @@ REGION_DESCR = OWNER_TAG + ' Region blocking'
 # Firewall rules: where each UniFi chain's rules go in OPNsense, as the
 # interfaces ('lan' stands for every LAN interface), the direction, and what
 # a source and a destination of "any" stand for ('!self' is anything but the
-# firewall, '!local' anything but the LAN networks). Internet Out goes on
-# the LAN interfaces because outbound NAT changes the source before
-# OPNsense's outbound rules see it.
+# firewall, 'local' the LAN networks and '!local' anything but them).
+# Internet Out goes on the LAN interfaces because outbound NAT changes the
+# source before OPNsense's outbound rules see it.
+# A site on zone-based policies sends them in a chain per pair of zones,
+# named source_destination: LAN is the Internal zone, WAN External and
+# LOCAL the gateway. LAN_LOCAL and WAN_LOCAL mean the same in both.
 FIREWALL_CHAINS = {
     'LAN_IN': ('lan', 'in', 'any', '!self'),
     'LAN_OUT': ('lan', 'out', '!self', 'any'),
@@ -86,7 +91,12 @@ FIREWALL_CHAINS = {
     'WAN_IN': ('wan', 'in', 'any', '!self'),
     'WAN_OUT': ('lan', 'in', 'any', '!local'),
     'WAN_LOCAL': ('wan', 'in', 'any', 'self'),
+    'LAN_LAN': ('lan', 'in', 'any', 'local'),
+    'LAN_WAN': ('lan', 'in', 'any', '!local'),
+    'WAN_LAN': ('wan', 'in', 'any', 'local'),
 }
+# zones this project has no networks for; their <zone>_subnets set says so
+FIREWALL_EMPTY_ZONES = ('GUEST', 'VPN', 'DMZ')
 # the actions and the protocols, as OPNsense names them
 FIREWALL_ACTIONS = {'RETURN': 'pass', 'ACCEPT': 'pass', 'DROP': 'block', 'REJECT': 'reject'}
 FIREWALL_PROTOCOLS = {'all': 'any', 'tcp': 'TCP', 'udp': 'UDP', 'tcp_udp': 'TCP/UDP',
@@ -366,8 +376,18 @@ def _firewall_rules(udapi):
     in the chain of their rule set (LAN_IN), among its own rules, with
     their rule index as their ID (20000-29999, or 40000-49999 for rules
     after the predefined ones). Rules that log also carry a FIREWALL_RULE
-    trigger tag. The controller's own rules use other IDs. A rule that can't be matched in OPNsense is skipped with a
-    warning, rather than applied as something wider."""
+    trigger tag. The controller's own rules use other IDs.
+
+    A site on zone-based policies sends a policy as a FIREWALL_POLICY rule
+    in the chain of its pair of zones (LAN_LAN), once per destination zone
+    it names, ahead of the controller's own rules there (Isolated
+    Networks). Its addresses and ports are in sets of its own
+    (policy_dst_ip_13). A copy that can't match anything, like one for a
+    zone without networks or one to the External zone whose destination
+    is a local address, is left out.
+
+    A rule that can't be matched in OPNsense is skipped with a warning,
+    rather than applied as something wider."""
     sets = {s['identification']['name']: s for s in udapi.get('firewall/sets', [])}
     # a network as a source or destination is a set the gateway makes
     # itself: NETv4_br40 holds the network, ADDRv4_br40 the gateway's address
@@ -382,27 +402,51 @@ def _firewall_rules(udapi):
                 sets[name]['entries'].append(str(entry))
     known = {'id', 'description', 'target', 'ipVersion', 'protocol', 'icmpType', 'icmpv6Type',
              'connectionState', 'source', 'destination', 'log', 'triggerTag', 'enabled'}
+    local = [ipaddress.ip_network(n, strict=False) for n in
+             (sets.get('local_zoned_subnets') or sets.get('local_network') or {}).get('entries') or []]
     rules = []
     for chain in udapi.get('firewall/filter', []):
         name = (chain.get('config') or {}).get('name')
         for rule in chain.get('rules', []):
             tag = (rule.get('triggerTag') or {}).get('type')
             index = rule.get('id', 0)
-            if not (tag == 'FIREWALL_RULE' or (tag is None and index // 10000 in (2, 4))):
+            if not (tag in ('FIREWALL_RULE', 'FIREWALL_POLICY') or (tag is None and index // 10000 in (2, 4))):
                 continue
             label = '%s rule %s (%s)' % (name, rule.get('id'), rule.get('description', ''))
+            if not rule.get('enabled', True):
+                continue
+            zones = (name or '').split('_')
+            if any(z in FIREWALL_EMPTY_ZONES and z + '_subnets' in sets and not sets[z + '_subnets'].get('entries')
+                   for z in zones):
+                logger.debug('Firewall %s is for a zone without networks', label)
+                continue
             if name not in FIREWALL_CHAINS:
                 logger.warning('Skipping firewall %s: its rule list is not applied', label)
                 continue
-            if not rule.get('enabled', True):
-                continue
             try:
-                rules.append(_firewall_rule(name, rule, sets, known))
+                found = _firewall_rule(name, rule, sets, known)
+                if found and not _reaches(found.destination, FIREWALL_CHAINS[name][3], local):
+                    raise LookupError(name)
+                rules.append(found)
             except ValueError as e:
                 logger.warning('Skipping firewall %s: %s', label, e)
             except LookupError:
                 logger.info('Firewall %s matches nothing, so it is not applied', label)
     return sorted((r for r in rules if r), key=lambda r: (r.chain, r.index, r.ip_version))
+
+
+def _reaches(destination, anything, local):
+    """Whether a rule to these addresses can match in a chain whose "any"
+    destination is `anything`: one for the LAN networks needs an address
+    in them, one for anything but them an address outside them."""
+    if not destination or anything not in ('local', '!local') or not local:
+        return True
+
+    def inside(address):
+        ends = [ipaddress.ip_network(a.strip(), strict=False) for a in address.split('-')]
+        return all(any(e.version == n.version and e.subnet_of(n) for n in local) for e in ends)
+    found = [inside(a) for a in destination]
+    return any(found) if anything == 'local' else not all(found)
 
 
 def _firewall_rule(chain, rule, sets, known):
@@ -527,7 +571,9 @@ def _networks_from(udapi):
         if not vlan or not address:
             continue
         network = Network(vlan=vlan, address=address, name=names.get(ident['id']) or 'VLAN%s' % vlan)
-        network.isolated = network.subnet in sets.get('isolated_subnets', [])
+        # zone-based policies name the set after the zone (LAN_isolated_subnets)
+        network.isolated = any(network.subnet in entries for name, entries in sets.items()
+                               if name == 'isolated_subnets' or (name or '').endswith('_isolated_subnets'))
         network.others = sorted(n for n in sets.get('local_network', []) if n != network.subnet)
         networks.append(network)
     return sorted(networks, key=lambda n: n.vlan)
@@ -792,8 +838,9 @@ class Reconciler:
             # the rule's own addresses, or what any stands for, with its negation
             if values or anything == 'any':
                 return field(values, 'network'), '0'
-            if anything == '!local':
-                return alias('network', ['__%s_network' % i for i in lan], 'local networks'), '1'
+            if anything in ('local', '!local'):
+                return (alias('network', ['__%s_network' % i for i in lan], 'local networks'),
+                        '1' if anything == '!local' else '0')
             return '(self)', '1' if anything == '!self' else '0'
 
         wanted = {}

@@ -261,8 +261,11 @@ def _uxg_fields(dc, ports, uptime=0):
         # and other paths switch whole output formats, so add only what's used.
         # utm v2 offers Ad Blocking in the UI and sends it as per-network
         # services.utm.dnsFilter entries (v5 switches to content filtering
-        # rules, dnsResolvRules).
-        'udapi_version': {'version': 48, 'versionDetail': {'services/dnsForwarder': 4, 'services/utm': 2}},
+        # rules, dnsResolvRules). firewall/filter v4 with firewall/mangle v6
+        # is what the controller calls zone-based firewall support: without
+        # them a site on zone-based policies sends none of its own rules.
+        'udapi_version': {'version': 48, 'versionDetail': {
+            'services/dnsForwarder': 4, 'services/utm': 2, 'firewall/filter': 4, 'firewall/mangle': 6}},
         'udapi_caps': 0,
         'usg2_caps': USG2_LIVE_UPDATE | USG2_PING_TEST,
         'inform_min_interval': LIVE_INFORM_INTERVAL,
